@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import random
+import select
 import struct
 import sys
 import time
@@ -29,7 +30,7 @@ TOKENS_MANUAL = [
 ]
 START_NODE_MANUAL = 1
 GAME_ID_MANUAL = 1
-FUSE_MS_MANUAL = 5000
+FUSE_MS_MANUAL = 10000
 PASS_MIN_MS_MANUAL = 300
 PASS_MAX_MS_MANUAL = 900
 INTERACTIVE_PASS_MANUAL = True
@@ -249,6 +250,46 @@ def recv_packet_once(sdr: adi.Pluto, cfg: LinkConfig) -> PotatoPacket | None:
     return decode_capture(rx, cfg)
 
 
+def choose_target_with_fuse(
+    candidates: list[int],
+    fuse_start_ms: int,
+) -> tuple[int | None, int]:
+    print(f"Pass to node # ({candidates}): ", flush=True)
+    t0 = time.monotonic()
+    last_print_mono = 0.0
+
+    while True:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        remaining_ms = int(fuse_start_ms) - elapsed_ms
+        if remaining_ms <= 0:
+            return None, 0
+
+        now = time.monotonic()
+        if (now - last_print_mono) >= 0.5:
+            print(f"  Fuse: {remaining_ms} ms", flush=True)
+            last_print_mono = now
+
+        ready, _, _ = select.select([sys.stdin], [], [], 0.2)
+        if not ready:
+            continue
+
+        raw = sys.stdin.readline().strip()
+        try:
+            choice = int(raw)
+        except ValueError:
+            print("Invalid entry. Enter a node number.", flush=True)
+            continue
+        if choice not in candidates:
+            print(f"Node {choice} is not a valid target right now.", flush=True)
+            continue
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        remaining_ms = int(fuse_start_ms) - elapsed_ms
+        if remaining_ms <= 0:
+            return None, 0
+        return choice, remaining_ms
+
+
 def _recv_packet_for_target(
     sdr: adi.Pluto,
     cfg: LinkConfig,
@@ -317,20 +358,26 @@ def run_phase1(args: argparse.Namespace) -> None:
             node_tx_gain[i] = float(cfg.tx_gain_db)
         set_sdr_tx_gain(sdrs[i], node_tx_gain[i])
 
-    active_nodes = list(sdrs.keys())
-    if args.start_node not in active_nodes:
-        raise ValueError(f"start node {args.start_node} is not in configured nodes {active_nodes}")
+    configured_nodes = list(sdrs.keys())
+    if args.start_node not in configured_nodes:
+        raise ValueError(f"start node {args.start_node} is not in configured nodes {configured_nodes}")
 
+    current_game_id = int(args.game_id)
+    active_nodes = list(configured_nodes)
     holder = args.start_node
     fuse_remaining = int(args.fuse_ms)
     seq = 0
+    eliminated_order: list[int] = []
 
-    print(
-        f"Controller online. nodes={active_nodes} start={holder} fuse={fuse_remaining} ms",
-        flush=True,
-    )
+    hold_time_ms: dict[int, int] = {n: 0 for n in configured_nodes}
+    fastest_pass: tuple[int, int, int, int] | None = None
 
     try:
+        print(
+            f"Controller online. nodes={active_nodes} start={holder} fuse={fuse_remaining} ms game_id={current_game_id}",
+            flush=True,
+        )
+
         while len(active_nodes) > 1:
             candidates = [n for n in active_nodes if n != holder]
             if not candidates:
@@ -341,49 +388,67 @@ def run_phase1(args: argparse.Namespace) -> None:
                 flush=True,
             )
 
+            fuse_before_turn = int(fuse_remaining)
+
             if args.interactive_pass:
                 print(
                     f"Holder is node {holder}. Choose next holder from {candidates}.",
                     flush=True,
                 )
-                target = None
-                while target is None:
-                    raw = input("Pass to node #: ").strip()
-                    try:
-                        choice = int(raw)
-                    except ValueError:
-                        print("Invalid entry. Enter a node number.", flush=True)
-                        continue
-                    if choice not in candidates:
-                        print(f"Node {choice} is not a valid target right now.", flush=True)
-                        continue
-                    target = choice
+                target, remaining_after_choice = choose_target_with_fuse(
+                    candidates=candidates,
+                    fuse_start_ms=fuse_remaining,
+                )
+                fuse_remaining = remaining_after_choice
+                consumed = max(0, fuse_before_turn - int(fuse_remaining))
+                hold_time_ms[holder] += consumed
+                if target is None or fuse_remaining <= 0:
+                    exploded_node = holder
+                    eliminated_order.append(exploded_node)
+                    print(f"BOOM! Node {holder} exploded while choosing target.", flush=True)
+                    active_nodes.remove(holder)
+                    if len(active_nodes) > 1:
+                        input("Press Enter to continue with remaining players... ")
+                        holder = random.choice(active_nodes)
+                        fuse_remaining = int(args.fuse_ms)
+                        print(
+                            f"Next round: active={active_nodes}, start={holder}, fuse={fuse_remaining} ms",
+                            flush=True,
+                        )
+                    continue
             else:
                 target = random.choice(candidates)
 
-            upper = min(args.pass_max_ms, max(100, fuse_remaining - 150))
-            lower = min(args.pass_min_ms, upper)
-            if upper <= 0:
-                upper = 100
-                lower = 50
+                upper = min(args.pass_max_ms, max(100, fuse_remaining - 150))
+                lower = min(args.pass_min_ms, upper)
+                if upper <= 0:
+                    upper = 100
+                    lower = 50
 
-            delay_ms = random.randint(lower, upper)
-            time.sleep(delay_ms / 1000.0)
-            fuse_remaining -= delay_ms
+                delay_ms = random.randint(lower, upper)
+                time.sleep(delay_ms / 1000.0)
+                fuse_remaining -= delay_ms
+                consumed = max(0, fuse_before_turn - int(fuse_remaining))
+                hold_time_ms[holder] += consumed
 
             if fuse_remaining <= 0:
+                exploded_node = holder
+                eliminated_order.append(exploded_node)
                 print(f"BOOM! Node {holder} exploded.", flush=True)
                 active_nodes.remove(holder)
-                if len(active_nodes) <= 1:
-                    break
-                holder = random.choice(active_nodes)
-                fuse_remaining = int(args.fuse_ms)
-                print(f"New round starts at node {holder} with fuse={fuse_remaining} ms", flush=True)
+                if len(active_nodes) > 1:
+                    input("Press Enter to continue with remaining players... ")
+                    holder = random.choice(active_nodes)
+                    fuse_remaining = int(args.fuse_ms)
+                    print(
+                        f"Next round: active={active_nodes}, start={holder}, fuse={fuse_remaining} ms",
+                        flush=True,
+                    )
                 continue
 
             seq += 1
             pkt = PotatoPacket(
-                game_id=args.game_id,
+                game_id=current_game_id,
                 seq=seq,
                 holder_id=target,
                 fuse_ms_remaining=fuse_remaining,
@@ -413,7 +478,7 @@ def run_phase1(args: argparse.Namespace) -> None:
                     rx_pkt = _recv_packet_for_target(
                         sdr=sdrs[target],
                         cfg=cfg,
-                        expected_game_id=args.game_id,
+                        expected_game_id=current_game_id,
                         expected_seq=seq,
                         expected_holder=target,
                         attempts=args.rx_attempts,
@@ -426,11 +491,16 @@ def run_phase1(args: argparse.Namespace) -> None:
 
             if rx_pkt is None:
                 fuse_remaining = max(1, fuse_remaining - 120)
+                hold_time_ms[holder] += 120
                 print(
                     f"Pass {holder}->{target} failed decode. seq={seq} fuse~{fuse_remaining} ms",
                     flush=True,
                 )
                 continue
+
+            pass_ms = max(1, fuse_before_turn - int(rx_pkt.fuse_ms_remaining))
+            if fastest_pass is None or pass_ms < fastest_pass[0]:
+                fastest_pass = (pass_ms, seq, holder, target)
 
             holder = target
             fuse_remaining = int(rx_pkt.fuse_ms_remaining)
@@ -439,10 +509,30 @@ def run_phase1(args: argparse.Namespace) -> None:
                 flush=True,
             )
 
-        if len(active_nodes) == 1:
-            print(f"Winner: node {active_nodes[0]}", flush=True)
+        winner = active_nodes[0] if len(active_nodes) == 1 else None
+        print("\n=== Game Stats ===", flush=True)
+        if winner is not None:
+            print(f"Winner: node {winner}", flush=True)
         else:
-            print("Game ended without a single winner (unexpected state)", flush=True)
+            print("Winner: unknown", flush=True)
+
+        if eliminated_order:
+            print(f"Elimination order: {eliminated_order}", flush=True)
+
+        longest_node = max(hold_time_ms, key=lambda n: hold_time_ms[n])
+        print(
+            f"Longest holder: node {longest_node} ({hold_time_ms[longest_node]} ms total)",
+            flush=True,
+        )
+
+        if fastest_pass is not None:
+            p_ms, p_seq, p_from, p_to = fastest_pass
+            print(
+                f"Fastest pass: seq {p_seq} node {p_from}->{p_to} ({p_ms} ms)",
+                flush=True,
+            )
+        else:
+            print("Fastest pass: none recorded", flush=True)
 
     finally:
         for node in sdrs.values():
