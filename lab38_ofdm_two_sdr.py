@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import argparse
+import random
+import struct
+import sys
 import time
 import zlib
 from dataclasses import dataclass
@@ -13,11 +17,25 @@ from remoteRF.drivers.adalm_pluto import adi
 LAB3_DIR = Path(__file__).resolve().parent / "lab3"
 LAB3_DIR.mkdir(exist_ok=True)
 
-# Set these manually for your two Pluto devices.
-TX_TOKEN_MANUAL = "Ibx87-7BfLY"
-RX_TOKEN_MANUAL = "Q_6mAsLyZ1w"
+PACKET_MAGIC = b"HP01"
+PREAMBLE_SEED = 132
+PREAMBLE_BITS = 128
 
-PACKET_MAGIC = b"PKT1"
+# Manual runtime config so you can run this file directly with no CLI args.
+TOKENS_MANUAL = [
+    "80jQiFMyBe8",  # Node 1 token
+    "-Eu8VyugbJ4",  # Node 2 token
+    "Yyj6TTGPVE0",  # Node 3 token
+]
+START_NODE_MANUAL = 1
+GAME_ID_MANUAL = 1
+FUSE_MS_MANUAL = 5000
+PASS_MIN_MS_MANUAL = 300
+PASS_MAX_MS_MANUAL = 900
+INTERACTIVE_PASS_MANUAL = True
+PASS_TIMEOUT_MS_MANUAL = 4500
+RX_GAINS_MANUAL = [45.0, 45.0, 56.0]
+TX_GAINS_MANUAL = [-30.0, -28.0, -30.0]
 
 
 @dataclass
@@ -26,8 +44,16 @@ class LinkConfig:
     carrier_hz: int = int(915e6)
     tx_gain_db: float = -35.0
     rx_gain_db: float = 45.0
-    rx_buffer_size: int = int(250_000)
+    rx_buffer_size: int = int(120_000)
     sps: int = 10
+
+
+@dataclass
+class PotatoPacket:
+    game_id: int
+    seq: int
+    holder_id: int
+    fuse_ms_remaining: int
 
 
 def _bytes_to_bits(data: bytes) -> np.ndarray:
@@ -63,37 +89,79 @@ def _upsample_rect(symbols: np.ndarray, sps: int) -> np.ndarray:
     return np.repeat(symbols, sps)
 
 
-def _pack_message_bits(message: str) -> np.ndarray:
-    payload = message.encode("utf-8")
-    if len(payload) > 1023:
-        raise ValueError("message too long; keep <= 1023 bytes")
-
-    header = PACKET_MAGIC + len(payload).to_bytes(2, "big")
-    crc = (zlib.crc32(payload) & 0xFFFFFFFF).to_bytes(4, "big")
-    return _bytes_to_bits(header + payload + crc)
+def _preamble_bits() -> np.ndarray:
+    rng = np.random.default_rng(PREAMBLE_SEED)
+    return rng.integers(0, 2, size=PREAMBLE_BITS, dtype=np.uint8)
 
 
-def _build_tx_waveform(message: str, cfg: LinkConfig) -> tuple[np.ndarray, int]:
-    rng = np.random.default_rng(132)
-    preamble_bits = rng.integers(0, 2, size=128, dtype=np.uint8)
-    packet_bits = _pack_message_bits(message)
+def encode_packet(pkt: PotatoPacket) -> bytes:
+    body = struct.pack(
+        ">HHBI",
+        int(pkt.game_id) & 0xFFFF,
+        int(pkt.seq) & 0xFFFF,
+        int(pkt.holder_id) & 0xFF,
+        int(pkt.fuse_ms_remaining) & 0xFFFFFFFF,
+    )
+    crc = (zlib.crc32(body) & 0xFFFFFFFF).to_bytes(4, "big")
+    return PACKET_MAGIC + body + crc
 
-    # Repeat full frame to make capture timing simple.
-    frame_bits = np.concatenate([preamble_bits, packet_bits])
-    stream_bits = np.tile(frame_bits, 40)
 
+def decode_packet(packet_bytes: bytes) -> PotatoPacket | None:
+    if len(packet_bytes) < 4 + 2 + 2 + 1 + 4 + 4:
+        return None
+    if packet_bytes[:4] != PACKET_MAGIC:
+        return None
+
+    body = packet_bytes[4 : 4 + 2 + 2 + 1 + 4]
+    crc_rx = packet_bytes[4 + 2 + 2 + 1 + 4 : 4 + 2 + 2 + 1 + 4 + 4]
+    crc_calc = (zlib.crc32(body) & 0xFFFFFFFF).to_bytes(4, "big")
+    if crc_rx != crc_calc:
+        return None
+
+    game_id, seq, holder_id, fuse_ms_remaining = struct.unpack(
+        ">HHBI", body
+    )
+    return PotatoPacket(
+        game_id=game_id,
+        seq=seq,
+        holder_id=holder_id,
+        fuse_ms_remaining=fuse_ms_remaining,
+    )
+
+
+def build_tx_waveform(packet_bytes: bytes, cfg: LinkConfig, repeats: int = 20) -> np.ndarray:
+    preamble = _preamble_bits()
+    packet_bits = _bytes_to_bits(packet_bytes)
+    frame_bits = np.concatenate([preamble, packet_bits])
+
+    stream_bits = np.tile(frame_bits, int(repeats))
     tx_syms = _dbpsk_mod(stream_bits)
     tx = _upsample_rect(tx_syms, cfg.sps)
     tx = tx / (np.max(np.abs(tx)) + 1e-12)
-
-    np.save(LAB3_DIR / "dbpsk_preamble_bits.npy", preamble_bits)
-    np.save(LAB3_DIR / "dbpsk_frame_bits.npy", frame_bits)
-    np.save(LAB3_DIR / "dbpsk_tx_waveform.npy", tx.astype(np.complex64))
-    return tx.astype(np.complex64), len(packet_bits)
+    return tx.astype(np.complex64)
 
 
-def _try_decode_bits(hard_bits: np.ndarray, preamble_bits: np.ndarray, max_payload_bytes: int = 1023) -> str | None:
-    if hard_bits.size < preamble_bits.size + 80:
+def decode_capture(rx: np.ndarray, cfg: LinkConfig) -> PotatoPacket | None:
+    preamble_bits = _preamble_bits()
+
+    rx = rx.astype(np.complex128)
+    rx = rx / (np.max(np.abs(rx)) + 1e-12)
+    smooth = np.convolve(rx, np.ones(cfg.sps) / cfg.sps, mode="same")
+
+    for phase in range(cfg.sps):
+        syms = smooth[phase:: cfg.sps]
+        bits = _dbpsk_demod(syms)
+        pkt = _find_packet_from_bits(bits, preamble_bits)
+        if pkt is not None:
+            return pkt
+
+    return None
+
+
+def _find_packet_from_bits(hard_bits: np.ndarray, preamble_bits: np.ndarray) -> PotatoPacket | None:
+    min_packet_bytes = 4 + 2 + 2 + 1 + 4 + 4
+    min_total_bits = preamble_bits.size + (min_packet_bytes * 8)
+    if hard_bits.size < min_total_bits:
         return None
 
     a = 2 * hard_bits.astype(np.int16) - 1
@@ -102,69 +170,25 @@ def _try_decode_bits(hard_bits: np.ndarray, preamble_bits: np.ndarray, max_paylo
     if corr.size == 0:
         return None
 
-    # Check several strongest alignment candidates.
     order = np.argsort(corr)[::-1]
-    top = order[:20]
-
-    for start in top:
-        if corr[start] < 0.65 * preamble_bits.size:
+    for start in order[:20]:
+        if corr[start] < 0.45 * preamble_bits.size:
             continue
 
         pos = start + preamble_bits.size
-
-        # Header = magic(4) + length(2)
-        hdr_bits_len = (4 + 2) * 8
-        if pos + hdr_bits_len > hard_bits.size:
+        packet_bits = hard_bits[pos : pos + min_packet_bytes * 8]
+        if packet_bits.size < min_packet_bytes * 8:
             continue
 
-        hdr = _bits_to_bytes(hard_bits[pos : pos + hdr_bits_len])
-        if len(hdr) != 6:
-            continue
-        if hdr[:4] != PACKET_MAGIC:
-            continue
-
-        msg_len = int.from_bytes(hdr[4:6], "big")
-        if msg_len < 0 or msg_len > max_payload_bytes:
-            continue
-
-        total_bits = hdr_bits_len + (msg_len * 8) + 32
-        if pos + total_bits > hard_bits.size:
-            continue
-
-        body = _bits_to_bytes(hard_bits[pos + hdr_bits_len : pos + total_bits])
-        if len(body) < msg_len + 4:
-            continue
-
-        payload = body[:msg_len]
-        rx_crc = body[msg_len : msg_len + 4]
-        calc_crc = (zlib.crc32(payload) & 0xFFFFFFFF).to_bytes(4, "big")
-        if rx_crc != calc_crc:
-            continue
-
-        return payload.decode("utf-8", errors="replace")
+        packet_bytes = _bits_to_bytes(packet_bits)
+        pkt = decode_packet(packet_bytes)
+        if pkt is not None:
+            return pkt
 
     return None
 
 
-def _decode_capture(rx: np.ndarray, cfg: LinkConfig) -> str | None:
-    preamble_bits = np.load(LAB3_DIR / "dbpsk_preamble_bits.npy")
-
-    # Normalize and mild smoothing to improve symbol decisions.
-    rx = rx.astype(np.complex128)
-    rx = rx / (np.max(np.abs(rx)) + 1e-12)
-    smooth = np.convolve(rx, np.ones(cfg.sps) / cfg.sps, mode="same")
-
-    for phase in range(cfg.sps):
-        syms = smooth[phase:: cfg.sps]
-        bits = _dbpsk_demod(syms)
-        msg = _try_decode_bits(bits, preamble_bits)
-        if msg is not None:
-            return msg
-
-    return None
-
-
-def _setup_tx_sdr(token: str, cfg: LinkConfig) -> adi.Pluto:
+def setup_sdr(token: str, cfg: LinkConfig) -> adi.Pluto:
     sdr = adi.Pluto(token=token)
     sdr.sample_rate = int(cfg.sample_rate)
 
@@ -173,12 +197,6 @@ def _setup_tx_sdr(token: str, cfg: LinkConfig) -> adi.Pluto:
     sdr.tx_lo = int(cfg.carrier_hz)
     sdr.tx_hardwaregain_chan0 = float(cfg.tx_gain_db)
     sdr.tx_cyclic_buffer = True
-    return sdr
-
-
-def _setup_rx_sdr(token: str, cfg: LinkConfig) -> adi.Pluto:
-    sdr = adi.Pluto(token=token)
-    sdr.sample_rate = int(cfg.sample_rate)
 
     sdr.rx_destroy_buffer()
     sdr.rx_lo = int(cfg.carrier_hz)
@@ -189,7 +207,15 @@ def _setup_rx_sdr(token: str, cfg: LinkConfig) -> adi.Pluto:
     return sdr
 
 
-def _teardown_sdr(sdr: adi.Pluto) -> None:
+def set_sdr_rx_gain(sdr: adi.Pluto, gain_db: float) -> None:
+    sdr.rx_hardwaregain_chan0 = float(gain_db)
+
+
+def set_sdr_tx_gain(sdr: adi.Pluto, gain_db: float) -> None:
+    sdr.tx_hardwaregain_chan0 = float(gain_db)
+
+
+def teardown_sdr(sdr: adi.Pluto) -> None:
     try:
         sdr.tx_destroy_buffer()
     except Exception:
@@ -200,75 +226,283 @@ def _teardown_sdr(sdr: adi.Pluto) -> None:
         pass
 
 
-def run_once() -> None:
-    cfg = LinkConfig()
+def _build_scaled_tx_for_packet(pkt: PotatoPacket, cfg: LinkConfig) -> np.ndarray:
+    payload = encode_packet(pkt)
+    tx = build_tx_waveform(payload, cfg, repeats=60)
+    tx_scaled = tx / (np.max(np.abs(tx)) + 1e-12) * (2**14)
+    return tx_scaled
 
-    if not TX_TOKEN_MANUAL or not RX_TOKEN_MANUAL:
-        raise ValueError("set TX_TOKEN_MANUAL and RX_TOKEN_MANUAL in this file")
 
-    message = input("Enter message to transmit: ").strip()
-    if not message:
-        raise ValueError("message cannot be empty")
+def start_packet_tx(sdr: adi.Pluto, tx_scaled: np.ndarray) -> None:
+    sdr.tx_destroy_buffer()
+    sdr.tx(tx_scaled)
 
-    tx_waveform, packet_bits = _build_tx_waveform(message, cfg)
-    tx_scaled = tx_waveform / (np.max(np.abs(tx_waveform)) + 1e-12) * (2**14)
 
-    print("Connecting to TX and RX SDRs...", flush=True)
-    tx_sdr = _setup_tx_sdr(TX_TOKEN_MANUAL, cfg)
-    rx_sdr = _setup_rx_sdr(RX_TOKEN_MANUAL, cfg)
+def stop_packet_tx(sdr: adi.Pluto) -> None:
+    sdr.tx_destroy_buffer()
 
-    rx_best = None
-    decoded = None
 
-    trial_tx_gains = [-40.0, -35.0, -30.0, -25.0]
-    trial_rx_gains = [35.0, 40.0, 45.0, 50.0, 55.0]
+def recv_packet_once(sdr: adi.Pluto, cfg: LinkConfig) -> PotatoPacket | None:
+    sdr.rx_destroy_buffer()
+    _ = sdr.rx()
+    rx = sdr.rx()
+    return decode_capture(rx, cfg)
+
+
+def _recv_packet_for_target(
+    sdr: adi.Pluto,
+    cfg: LinkConfig,
+    expected_game_id: int,
+    expected_seq: int,
+    expected_holder: int,
+    attempts: int = 10,
+    max_wait_ms: int | None = None,
+) -> PotatoPacket | None:
+    t0 = time.monotonic()
+    for i in range(attempts):
+        if max_wait_ms is not None:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            if elapsed_ms >= max_wait_ms:
+                print(f"    RX local timeout after {elapsed_ms} ms", flush=True)
+                break
+        print(f"    RX attempt {i + 1}/{attempts}", flush=True)
+        pkt = recv_packet_once(sdr, cfg)
+        if max_wait_ms is not None:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            if elapsed_ms >= max_wait_ms and pkt is None:
+                print(f"    RX local timeout after {elapsed_ms} ms", flush=True)
+                break
+        if pkt is None:
+            continue
+        if pkt.game_id != expected_game_id:
+            continue
+        if pkt.seq < expected_seq:
+            continue
+        if pkt.holder_id != expected_holder:
+            continue
+        return pkt
+    return None
+
+
+def run_phase1(args: argparse.Namespace) -> None:
+    cfg = LinkConfig(
+        sample_rate=args.sample_rate,
+        carrier_hz=args.carrier_hz,
+        tx_gain_db=args.tx_gain_db,
+        rx_gain_db=args.rx_gain_db,
+        rx_buffer_size=args.rx_buffer_size,
+        sps=args.sps,
+    )
+
+    tokens = [t for t in args.tokens if t]
+    if len(tokens) < 2:
+        raise ValueError("need at least two SDR tokens (set TOKENS_MANUAL or pass --tokens)")
+
+    sdrs: dict[int, adi.Pluto] = {}
+    for i, token in enumerate(tokens, start=1):
+        sdrs[i] = setup_sdr(token, cfg)
+
+    node_rx_gain: dict[int, float] = {}
+    node_tx_gain: dict[int, float] = {}
+    for i in sdrs.keys():
+        if i - 1 < len(args.rx_gains):
+            node_rx_gain[i] = float(args.rx_gains[i - 1])
+        else:
+            node_rx_gain[i] = float(cfg.rx_gain_db)
+        set_sdr_rx_gain(sdrs[i], node_rx_gain[i])
+
+        if i - 1 < len(args.tx_gains):
+            node_tx_gain[i] = float(args.tx_gains[i - 1])
+        else:
+            node_tx_gain[i] = float(cfg.tx_gain_db)
+        set_sdr_tx_gain(sdrs[i], node_tx_gain[i])
+
+    active_nodes = list(sdrs.keys())
+    if args.start_node not in active_nodes:
+        raise ValueError(f"start node {args.start_node} is not in configured nodes {active_nodes}")
+
+    holder = args.start_node
+    fuse_remaining = int(args.fuse_ms)
+    seq = 0
+
+    print(
+        f"Controller online. nodes={active_nodes} start={holder} fuse={fuse_remaining} ms",
+        flush=True,
+    )
 
     try:
-        total = len(trial_tx_gains) * len(trial_rx_gains)
-        k = 0
-
-        for tx_gain in trial_tx_gains:
-            tx_sdr.tx_destroy_buffer()
-            tx_sdr.tx_hardwaregain_chan0 = float(tx_gain)
-            tx_sdr.tx(tx_scaled)
-            time.sleep(0.2)
-
-            for rx_gain in trial_rx_gains:
-                k += 1
-                print(f"Attempt {k}/{total}: tx={tx_gain} dB, rx={rx_gain} dB", flush=True)
-                rx_sdr.rx_hardwaregain_chan0 = float(rx_gain)
-
-                rx_sdr.rx_destroy_buffer()
-                _ = rx_sdr.rx()
-                rx = rx_sdr.rx()
-                np.save(LAB3_DIR / "dbpsk_rx_capture.npy", rx)
-
-                msg = _decode_capture(rx, cfg)
-                if msg is not None:
-                    rx_best = rx
-                    decoded = msg
-                    print(f"  decoded: {msg}", flush=True)
-                    if msg == message:
-                        print(f"Found working gains: tx={tx_gain} dB, rx={rx_gain} dB", flush=True)
-                        break
-                else:
-                    print("  decode failed", flush=True)
-
-            if decoded == message:
+        while len(active_nodes) > 1:
+            candidates = [n for n in active_nodes if n != holder]
+            if not candidates:
                 break
 
+            print(
+                f"Current holder: node {holder} | fuse remaining: {fuse_remaining} ms",
+                flush=True,
+            )
+
+            if args.interactive_pass:
+                print(
+                    f"Holder is node {holder}. Choose next holder from {candidates}.",
+                    flush=True,
+                )
+                target = None
+                while target is None:
+                    raw = input("Pass to node #: ").strip()
+                    try:
+                        choice = int(raw)
+                    except ValueError:
+                        print("Invalid entry. Enter a node number.", flush=True)
+                        continue
+                    if choice not in candidates:
+                        print(f"Node {choice} is not a valid target right now.", flush=True)
+                        continue
+                    target = choice
+            else:
+                target = random.choice(candidates)
+
+            upper = min(args.pass_max_ms, max(100, fuse_remaining - 150))
+            lower = min(args.pass_min_ms, upper)
+            if upper <= 0:
+                upper = 100
+                lower = 50
+
+            delay_ms = random.randint(lower, upper)
+            time.sleep(delay_ms / 1000.0)
+            fuse_remaining -= delay_ms
+
+            if fuse_remaining <= 0:
+                print(f"BOOM! Node {holder} exploded.", flush=True)
+                active_nodes.remove(holder)
+                if len(active_nodes) <= 1:
+                    break
+                holder = random.choice(active_nodes)
+                fuse_remaining = int(args.fuse_ms)
+                print(f"New round starts at node {holder} with fuse={fuse_remaining} ms", flush=True)
+                continue
+
+            seq += 1
+            pkt = PotatoPacket(
+                game_id=args.game_id,
+                seq=seq,
+                holder_id=target,
+                fuse_ms_remaining=fuse_remaining,
+            )
+            tx_scaled = _build_scaled_tx_for_packet(pkt, cfg)
+
+            rx_pkt = None
+            pass_t0 = time.monotonic()
+            for r in range(args.pass_retries):
+                elapsed_ms = int((time.monotonic() - pass_t0) * 1000)
+                if elapsed_ms >= args.pass_timeout_ms:
+                    print(
+                        f"  pass timeout after {elapsed_ms} ms waiting for node {target}",
+                        flush=True,
+                    )
+                    break
+
+                print(
+                    f"  pass retry {r + 1}/{args.pass_retries} to node {target}",
+                    flush=True,
+                )
+                set_sdr_tx_gain(sdrs[holder], node_tx_gain[holder])
+                start_packet_tx(sdrs[holder], tx_scaled)
+                time.sleep(0.03)
+                try:
+                    remaining_ms = max(50, args.pass_timeout_ms - elapsed_ms)
+                    rx_pkt = _recv_packet_for_target(
+                        sdr=sdrs[target],
+                        cfg=cfg,
+                        expected_game_id=args.game_id,
+                        expected_seq=seq,
+                        expected_holder=target,
+                        attempts=args.rx_attempts,
+                        max_wait_ms=remaining_ms,
+                    )
+                finally:
+                    stop_packet_tx(sdrs[holder])
+                if rx_pkt is not None:
+                    break
+
+            if rx_pkt is None:
+                fuse_remaining = max(1, fuse_remaining - 120)
+                print(
+                    f"Pass {holder}->{target} failed decode. seq={seq} fuse~{fuse_remaining} ms",
+                    flush=True,
+                )
+                continue
+
+            holder = target
+            fuse_remaining = int(rx_pkt.fuse_ms_remaining)
+            print(
+                f"Pass {seq}: holder -> node {holder}, fuse={fuse_remaining} ms",
+                flush=True,
+            )
+
+        if len(active_nodes) == 1:
+            print(f"Winner: node {active_nodes[0]}", flush=True)
+        else:
+            print("Game ended without a single winner (unexpected state)", flush=True)
+
     finally:
-        _teardown_sdr(tx_sdr)
-        _teardown_sdr(rx_sdr)
+        for node in sdrs.values():
+            teardown_sdr(node)
 
-    if decoded != message:
-        raise RuntimeError("no exact message match found; adjust antenna placement and rerun")
 
-    print(f"Transmitted packet bits: {packet_bits}")
-    print(f"Transmitted: {message}")
-    print(f"Decoded:     {decoded}")
-    print("Status: SUCCESS (exact match)")
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Phase 1: single-process multi-SDR hot potato runtime")
+    p.add_argument(
+        "--tokens",
+        nargs="*",
+        default=TOKENS_MANUAL,
+        help="list of Pluto tokens, one per SDR node",
+    )
+    p.add_argument("--start-node", type=int, default=START_NODE_MANUAL)
+    p.add_argument("--game-id", type=int, default=GAME_ID_MANUAL)
+    p.add_argument("--fuse-ms", type=int, default=FUSE_MS_MANUAL, help="initial fuse for starting holder")
+    p.add_argument("--pass-min-ms", type=int, default=PASS_MIN_MS_MANUAL)
+    p.add_argument("--pass-max-ms", type=int, default=PASS_MAX_MS_MANUAL)
+    p.add_argument(
+        "--interactive-pass",
+        action="store_true",
+        default=INTERACTIVE_PASS_MANUAL,
+        help="prompt for next holder node each pass",
+    )
+    p.add_argument("--pass-timeout-ms", type=int, default=PASS_TIMEOUT_MS_MANUAL)
+    p.add_argument(
+        "--rx-gains",
+        nargs="*",
+        type=float,
+        default=RX_GAINS_MANUAL,
+        help="per-node RX gains in dB, aligned with token order",
+    )
+    p.add_argument(
+        "--tx-gains",
+        nargs="*",
+        type=float,
+        default=TX_GAINS_MANUAL,
+        help="per-node TX gains in dB, aligned with token order",
+    )
+    p.add_argument("--rx-attempts", type=int, default=6)
+    p.add_argument("--pass-retries", type=int, default=3)
+
+    p.add_argument("--sample-rate", type=int, default=int(1e6))
+    p.add_argument("--carrier-hz", type=int, default=int(915e6))
+    p.add_argument("--tx-gain-db", type=float, default=-35.0)
+    p.add_argument("--rx-gain-db", type=float, default=45.0)
+    p.add_argument("--rx-buffer-size", type=int, default=int(120_000))
+    p.add_argument("--sps", type=int, default=10)
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+
+    if len(sys.argv) == 1:
+        args.tokens = TOKENS_MANUAL
+
+    run_phase1(args)
 
 
 if __name__ == "__main__":
-    run_once()
+    main()
