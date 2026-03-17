@@ -1,127 +1,145 @@
-# ECE132A Lab 3 Notes
+# Hot Potato SDR Game
 
-This repo contains the Lab 3 TX/RX processing chain for Pluto SDR experiments.
+This repository currently focuses on a multi-SDR Hot Potato game over Pluto SDR links.
 
-## What Was Changed (Brief)
+There are two main scripts:
 
-- Added **RRC pulse support** in `ece132a.py` with `get_rrc_pulse(...)`.
-- Updated TX/RX pipeline to use RRC pulse shaping and matched filtering:
-  - `lab31.py` (TX shaping)
-  - `lab33.py` (preamble correlation reference)
-  - `lab34.py` (matched filter output)
-- `lab31.py` now regenerates and saves:
-  - `lab3/zadoff_chu_sequence2.npy`
-  - `lab3/tx_signal2.npy`
-  - `lab3/tx_payload_symbols2.npy`
-- Improved frame sync in `lab33.py` using valid-lag peak selection for cyclic captures.
-- `lab34.py` saves matched-filter output to `lab3/mf_output2.npy`.
-- `lab35.py` updated receiver processing with:
-  - pilot-based timing/CFO/channel estimation,
-  - residual phase tracking,
-  - **7-tap LMS equalizer** (pilot-trained then decision-directed).
+- `HotPotatoMaster.py`: one-controller mode (single process controls all SDR nodes)
+- `HotPotatoPlayer.py`: distributed player mode (one script per person/device)
 
-## Current Parameters (In Code)
+Both use the same DBPSK packet transport idea:
 
-### Core DSP (`lab31.py`, `lab33.py`, `lab34.py`, `lab35.py`)
-- `N = 1000`
-- `symbols_per_sec = 1e5`
-- `samples_per_symbol = 10`
-- Pulse shaping: `RRC`
-- `RRC beta = 0.5`
-- `RRC span = 10`
+- known preamble for sync,
+- packed game payload,
+- CRC validation,
+- retries around SDR TX/RX timing.
 
-### Receiver Tuning (`lab35.py`)
-- `num_pilots = min(400, N // 2)`
-- Phase tracker: `alpha = 0.01`
-- LMS equalizer:
-  - `eq_taps = 7`
-  - `mu_train = 0.001`
-  - `mu_dd = 0.0008`
+## Quick Start
 
-### SDR Settings (`sdr_lab3.py`)
-- `sample_rate = 1e6`
-- `tx_carrier_freq_Hz = 915e6`
-- `rx_carrier_freq_Hz = 915e6`
-- `tx_gain_dB = -25`
-- `rx_gain_dB = 45`
-- `rx_agc_mode = 'manual'`
-- `rx_buffer_size = 500e3`
-- `tx_cyclic_buffer = True`
+## Option A: Master Mode (Easiest For Testing)
 
-## Utility Scripts Added
+Use `HotPotatoMaster.py` when one computer controls all SDR tokens.
 
-- `run_lab3_pipeline.py`
-  - Runs full chain in order:
-    1. `lab31.py`
-    2. `sdr_lab3.py`
-    3. `lab33.py`
-    4. `lab34.py`
-    5. `lab35.py`
+1. Edit token list in `HotPotatoMaster.py`:
 
-- `gain_sweep.py`
-  - Sweeps TX/RX gains and prints **SER-only** lines.
+```python
+TOKENS_MANUAL = [
+    "token_node1",
+    "token_node2",
+    "token_node3",
+]
+```
 
-- `ser_param_sweep.py`
-  - Sweeps `alpha`, `mu_train`, `mu_dd` and prints SER + best combo.
+2. Optional gameplay settings in `HotPotatoMaster.py`:
 
-## Current Typical Workflow
+- `START_NODE_MANUAL`
+- `FUSE_MS_MANUAL` (default 10000 ms)
+- `RX_GAINS_MANUAL`
+- `TX_GAINS_MANUAL`
 
-1. `python3.10 lab31.py`
-2. `python3.10 sdr_lab3.py`
-3. `python3.10 lab33.py`
-4. `python3.10 lab34.py`
-5. `python3.10 lab35.py`
-
-Or run everything with:
+3. Run:
 
 ```bash
-python3.10 run_lab3_pipeline.py
+python3.10 HotPotatoMaster.py
 ```
+
+You will be prompted to choose the target node each pass.
+
+## Option B: Player Mode (Split Across People)
+
+Use `HotPotatoPlayer.py` when each player runs their own SDR.
+
+Each player edits:
+
+- `TOKEN_MANUAL` -> that player's SDR token
+- `NODE_ID_MANUAL` -> unique node id
+- `NODE_IDS_MANUAL` -> same list for everyone (example `[1, 2, 3]`)
+- exactly one player sets `START_HOLDER_MANUAL = True`
+
+Run on each player machine:
+
+```bash
+python3.10 HotPotatoPlayer.py
+```
+
+## How To Play
+
+1. The current holder is shown in terminal output.
+2. Holder chooses who to pass to (cannot choose self).
+3. Fuse counts down in milliseconds.
+4. If fuse hits 0 while holding, that node explodes and is eliminated.
+5. In master mode:
+   - after an elimination, game pauses for Enter,
+   - then continues with remaining players,
+   - final stats print when one winner remains.
+
+## What The Code Is Doing (Logic)
+
+## 1) Packet Layer
+
+Each transmitted frame contains:
+
+- `PACKET_MAGIC` marker
+- game metadata (game id, sequence, holder, fuse, etc.)
+- CRC32
+
+On receive, packets are accepted only if:
+
+- magic matches,
+- CRC matches,
+- fields match expected game constraints.
+
+## 2) Physical Link Layer
+
+- Modulation: differential BPSK (DBPSK)
+- Preamble: deterministic random bit pattern
+- Framing: preamble + packet bits repeated across the TX burst
+- Receiver:
+  - capture IQ,
+  - smooth and symbol-sample at candidate phases,
+  - correlate for preamble,
+  - decode and CRC-check payload.
+
+## 3) Game State Machine (Master)
+
+In `HotPotatoMaster.py`:
+
+1. Keep list of active nodes.
+2. Track current holder and remaining fuse.
+3. On each turn:
+   - choose pass target (interactive or random),
+   - decrement fuse by decision/pass time,
+   - transmit packet from holder SDR,
+   - verify target received packet.
+4. If fuse expires, eliminate holder.
+5. Pause for user input after elimination when more than one node remains.
+6. Continue until one node remains.
+7. Print final stats:
+   - winner,
+   - elimination order,
+   - longest holder total time,
+   - fastest successful pass.
+
+## 4) Game State Machine (Player)
+
+In `HotPotatoPlayer.py`:
+
+1. Each player listens continuously.
+2. On new packet, prints pass/elimination notifications.
+3. If packet holder is this node:
+   - prompt for target,
+   - fuse keeps counting down while user is deciding,
+   - if timer expires during choice, player explodes.
+4. Broadcast updated packet to all.
+
+## Tuning Tips
+
+- Start with 2 nodes, then move to 3.
+- If one link is weak, increase only that target node's RX gain first.
+- Keep antennas similarly oriented and avoid extreme near-field saturation.
+- If decode reliability drops, lower data pressure by increasing retries and/or buffer tuning.
 
 ## Notes
 
-- SER can vary due to lab interference/channel changes.
-- For fair comparisons, use multiple captures per setting and compare median SER.
-
-## Two-SDR OFDM Message Demo (New)
-
-Use `lab38_ofdm_two_sdr.py` to transmit a short UTF-8 message over OFDM using two Pluto SDRs.
-
-### Features
-
-- 64-point OFDM with CP length 16
-- QPSK data on 48 subcarriers + 4 pilot tones
-- Preamble-based frame sync
-- One-tap channel estimate + pilot phase correction
-
-### 1) Start TX SDR
-
-Set your TX token and run:
-
-```bash
-export PLUTO_TX_TOKEN="<tx-token>"
-python3.10 lab38_ofdm_two_sdr.py tx --message "HELLO FROM OFDM"
-```
-
-TX runs continuously (cyclic buffer) until `Ctrl+C`.
-
-### 2) Capture + Decode on RX SDR
-
-Set your RX token and run:
-
-```bash
-export PLUTO_RX_TOKEN="<rx-token>"
-python3.10 lab38_ofdm_two_sdr.py rx
-```
-
-The script prints the decoded message and saves capture artifacts to `lab3/`:
-
-- `lab3/ofdm_tx_frame.npy`
-- `lab3/ofdm_rx_capture.npy`
-
-### Optional Tuning
-
-- TX gain: `--tx-gain-db` (example `-40` to `-25`)
-- RX gain: `--rx-gain-db` (example `35` to `55`)
-- Carrier frequency: `--carrier-hz`
-- Sample rate: `--sample-rate`
+- This README reflects the current Hot Potato game scripts, not the old lab31-lab37 flow.
+- Legacy experiment files may still exist in the repository for reference/history.
